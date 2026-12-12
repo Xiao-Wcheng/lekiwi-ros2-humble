@@ -13,6 +13,10 @@
 # limitations under the License.
 
 
+class ActionDispatchCancelled(Exception):
+    """An operator stop cancelled a pending command before actuator I/O."""
+
+
 class DeviceNotConnectedError(ConnectionError):
     """Exception raised when the device is not connected."""
 

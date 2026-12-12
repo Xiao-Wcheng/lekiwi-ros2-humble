@@ -3,6 +3,7 @@
 import json
 import math
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -17,8 +18,23 @@ from std_srvs.srv import SetBool, Trigger
 
 from .core import Controller, JOINTS, POSITION_KEYS, parse_header
 from .configuration import expected_cameras_from_config, validate_expected_cameras
+from .freshness import source_time
 from .transport import Transport
 from .tasks import TaskManager
+
+
+def runtime_control_defaults(config):
+    """Read real-profile cadence before declaring parameters; ROS overrides still win."""
+    path = Path(config).expanduser()
+    cfg = json.loads(path.read_text()) if path.is_file() else {}
+    result = {}
+    for key, field, default in (("frequency", "control_hz", 60.0),
+                                ("observation_timeout", "observation_timeout_s", 0.5)):
+        value = cfg.get(field, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{field} must be finite and positive")
+        result[key] = float(value)
+    return result
 
 
 class BridgeNode(Node):
@@ -37,6 +53,7 @@ class BridgeNode(Node):
                 descriptor=ParameterDescriptor(dynamic_typing=True),
             ).value
         )
+        runtime_defaults = runtime_control_defaults(task_config)
         defaults = dict(
             host="127.0.0.1",
             command_port=5555,
@@ -47,9 +64,9 @@ class BridgeNode(Node):
             policy_observation_port=5576,
             teleop_command_port=5585,
             teleop_observation_port=5586,
-            frequency=30.0,
+            frequency=runtime_defaults["frequency"],
             command_timeout=0.3,
-            observation_timeout=0.5,
+            observation_timeout=runtime_defaults["observation_timeout"],
             max_linear=0.3,
             max_angular_deg=90.0,
             allow_tasks=False,
@@ -224,37 +241,65 @@ class BridgeNode(Node):
 
     def _tick(self):
         now = time.monotonic()
+        observation_to_publish = None
+        # Retire task ownership before a reconnect packet or queued worker commands.
+        if (self.controller.mode != "ros" and not self.controller.stopped
+                and now - self.controller.observed_at > self.controller.observation_timeout):
+            self.get_logger().warning("Host observation stream timed out; task stopped; restart explicitly")
+            self._select("ros", Trigger.Response())
         frames = self.transport.receive_observation()
         if frames:
             try:
                 if len(frames[0]) > 16384:
                     raise ValueError("Observation header too large")
+                sampled_at = source_time(json.loads(frames[0]), self.controller.observation_timeout)
                 state, names = parse_header(frames)
                 if set(names) != self.expected_cameras:
                     raise ValueError("Host camera list differs from expected_cameras")
-                images = {}
-                for name, jpeg in zip(names, frames[1:]):
-                    if not jpeg or len(jpeg) > 8_000_000:
-                        raise ValueError("Invalid JPEG size")
-                    image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if image is None or max(image.shape[:2]) > 4096:
-                        raise ValueError("Invalid JPEG image")
-                    images[name] = image
-                self.controller.observe(state, now)
-                self._publish_observation(state, images)
+                jpegs = dict(zip(names, frames[1:]))
+                if any(not jpeg or len(jpeg) > 8_000_000 for jpeg in jpegs.values()):
+                    raise ValueError("Invalid JPEG size")
+                self.controller.observe(state, sampled_at)
+                observation_to_publish = state, jpegs
                 self.transport.relay_observation(self.controller.mode, frames)
             except (ValueError, cv2.error) as exc:
                 self.get_logger().warning("Rejected observation: " + str(exc), throttle_duration_sec=2.0)
-        for source, command in self.transport.external_commands():
-            self.controller.external(source, command, now)
+        for source, command, sampled_at, expires_at in self.transport.external_commands():
+            now = time.monotonic()
+            self.controller.external(source, command, now, sampled_at=sampled_at, expires_at=expires_at)
         if self.tasks is not None:
             retired_mode = self.tasks.mode
             if self.tasks.finished() and self.controller.mode == retired_mode and not self.controller.stopped:
                 self.transport.flush_commands()
                 self.controller.select("ros", now)
+        now = time.monotonic()
         action = self.controller.action(now)
         if action is not None:
-            self.transport.send_action(action)
+            moving_base = any(action.get(key, 0.0) != 0.0 for key in ("x.vel", "y.vel", "theta.vel"))
+            # Stationary-base arm targets still belong to the producer's lease.
+            # A measured parking hold (commanded_at=-inf) may receive a new stamp.
+            forwarding_target = self.controller.mode != "ros" and math.isfinite(self.controller.commanded_at)
+            preserve_lease = moving_base or forwarding_target
+            self.transport.send_action(
+                action, sampled_at=self.controller.commanded_at if preserve_lease else None,
+                max_age=self.controller.command_timeout,
+                expires_at=self.controller.command_expires_at if preserve_lease else None,
+            )
+        # Send control before expensive raw image decoding/publication.
+        if observation_to_publish is not None:
+            state, jpegs = observation_to_publish
+            images = {}
+            for name, jpeg in jpegs.items():
+                if not self.image_pubs[name].get_subscription_count():
+                    continue
+                try:
+                    image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if image is None or max(image.shape[:2]) > 4096:
+                        raise ValueError("Invalid JPEG image")
+                    images[name] = image
+                except (ValueError, cv2.error) as exc:
+                    self.get_logger().warning("Rejected raw image: " + str(exc), throttle_duration_sec=2.0)
+            self._publish_observation(state, images)
 
     def _status(self):
         msg = String()

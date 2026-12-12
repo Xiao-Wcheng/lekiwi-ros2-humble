@@ -476,7 +476,7 @@ class OpenCVCamera(Camera):
             try:
                 raw_frame = self._read_from_hardware()
                 processed_frame = self._postprocess_image(raw_frame)
-                capture_time = time.perf_counter()
+                capture_time = time.monotonic()
 
                 with self.frame_lock:
                     self.latest_frame = processed_frame
@@ -610,13 +610,27 @@ class OpenCVCamera(Camera):
         if frame is None or timestamp is None:
             raise RuntimeError(f"{self} has not captured any frames yet.")
 
-        age_ms = (time.perf_counter() - timestamp) * 1e3
+        age_ms = (time.monotonic() - timestamp) * 1e3
         if age_ms > max_age_ms:
             raise TimeoutError(
                 f"{self} latest frame is too old: {age_ms:.1f} ms (max allowed: {max_age_ms} ms)."
             )
 
         return frame
+
+    @check_if_not_connected
+    def read_latest_with_timestamp(self, max_age_ms: int = 500):
+        """Atomic image and monotonic acquisition time for source-age validation."""
+        if self.thread is None or not self.thread.is_alive():
+            raise RuntimeError(f"{self} read thread is not running.")
+        with self.frame_lock:
+            frame, sampled_at = self.latest_frame, self.latest_timestamp
+        if frame is None or sampled_at is None:
+            raise RuntimeError(f"{self} has not captured any frames yet.")
+        age = time.monotonic() - sampled_at
+        if age < 0 or age * 1000 > max_age_ms:
+            raise TimeoutError(f"{self} latest frame is too old ({age:.3f}s)")
+        return frame, sampled_at
 
     def disconnect(self) -> None:
         """

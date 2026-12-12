@@ -9,7 +9,7 @@
   "wrist_rotation": 180,
   "camera_warmup_s": 20,
   "host_duration_s": 3600,
-  "max_relative_target_degrees": 10.0,
+  "max_relative_target_degrees": 180.0,
   "fps": 25,
   "episodes": 10,
   "episode_time_s": 30.0,
@@ -19,5 +19,9 @@
   "dataset_root": "/home/liushuo/Lekiwi/data/lekiwi_wrist_demo",
   "policy_path": "",
   "policy_device": "cuda",
-  "policy_duration_s": 60
+  "policy_duration_s": 60,
+  "control_hz": 60,
+  "follow_hz": 60,
+  "observation_hz": 25,
+  "observation_timeout_s": 0.5
 }

@@ -24,6 +24,7 @@ from std_srvs.srv import SetBool
 import zmq
 
 from lekiwi_ros2_bridge.bridge_node import BridgeNode
+from lekiwi_ros2_bridge.freshness import stamp, command_packet, unpack_command
 from lekiwi_ros2_bridge.core import POSITION_KEYS
 
 
@@ -100,12 +101,12 @@ def test_ros_commands_images_timeout_and_estop():
         try:
             while not stop.is_set():
                 while command.poll(0):
-                    action = command.recv_json()
+                    action, _ = unpack_command(command.recv_json(), .5)
                     received.put(action)
                     state.update(action)
                 try:
                     obs.send_multipart(
-                        [json.dumps(state | {"_cams": ["front", "wrist"]}).encode(), jpeg, jpeg], zmq.NOBLOCK
+                        [json.dumps(state | {"_cams": ["front", "wrist"], "_lekiwi": stamp()}).encode(), jpeg, jpeg], zmq.NOBLOCK
                     )
                 except zmq.Again:
                     pass

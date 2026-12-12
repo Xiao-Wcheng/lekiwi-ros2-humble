@@ -79,6 +79,9 @@ class BaseStrategy(RolloutStrategy):
                 with timer.section("telemetry"):
                     self._log_telemetry(obs_processed, step, ctx.runtime)
 
+                if ctx.runtime.shutdown_event.is_set():
+                    break
+
                 if episode_ended(robot.inner):
                     logger.info("Sim episode ended, starting a new one")
                     self._start_episode(robot, timer)

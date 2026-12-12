@@ -25,7 +25,9 @@ def policy_worker(tmp_path, monkeypatch):
         "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 240, 320)),
     }
     policy_config = types.SimpleNamespace(
-        type="act", image_features=image_features, input_features=image_features,
+        type="act", image_features=image_features,
+        input_features=image_features | {"observation.state": types.SimpleNamespace(shape=(6,))},
+        output_features={"action": types.SimpleNamespace(shape=(6,))},
     )
 
     class PreTrainedConfig:
@@ -62,6 +64,8 @@ def policy_worker(tmp_path, monkeypatch):
 
     config = lambda **kwargs: types.SimpleNamespace(**kwargs)
     stubs = {
+        "arm_policy": dict(run_policy_with_keyboard=lambda context, strategy, shutdown: (
+            strategy.setup(context), strategy.run(context), strategy.teardown(context))),
         "lerobot.configs": dict(PreTrainedConfig=PreTrainedConfig),
         "lerobot.inference": dict(SyncInferenceConfig=config),
         "lerobot.robots.lekiwi": dict(LeKiwiClientConfig=client_config),
@@ -103,6 +107,7 @@ def test_policy_passes_only_configured_wrist_camera_to_rollout(policy_worker):
 
     assert len(worker.calls.clients) == 1
     kwargs = worker.calls.clients[0]
+    assert kwargs["arm_only"] is True
     assert "cameras" in kwargs, "Omitting cameras silently restores the upstream front+wrist defaults"
     assert set(kwargs["cameras"]) == {"wrist"}
     camera = kwargs["cameras"]["wrist"]

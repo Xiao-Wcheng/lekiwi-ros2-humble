@@ -3,6 +3,7 @@ import socket
 import time
 import zmq
 from lekiwi_ros2_bridge.transport import Transport
+from lekiwi_ros2_bridge.freshness import command_packet, unpack_command
 
 
 def port():
@@ -28,14 +29,14 @@ def test_multipart_latest_observation_command_and_selected_relay():
         assert t.receive_observation(timeout_ms=500) == frames
         t.send_action({"x.vel": 0.1})
         assert host_cmd.poll(500)
-        assert host_cmd.recv_json() == {"x.vel": 0.1}
-        record_cmd.send_json({"x.vel": 0.2})
+        assert unpack_command(host_cmd.recv_json(), 0.5)[0] == {"x.vel": 0.1}
+        record_cmd.send_json(command_packet({"x.vel": 0.2}))
         time.sleep(0.05)
-        assert t.external_commands() == [("record", {"x.vel": 0.2})]
+        assert [(name, action) for name, action, sampled_at, expires_at in t.external_commands()] == [("record", {"x.vel": 0.2})]
         assert t.relay_observation("record", frames)
         assert record_obs.poll(500)
         assert record_obs.recv_multipart() == frames
-        record_cmd.send_json({"x.vel": 0.3})
+        record_cmd.send_json(command_packet({"x.vel": 0.3}))
         time.sleep(0.03)
         t.flush_commands()
         assert t.external_commands() == []

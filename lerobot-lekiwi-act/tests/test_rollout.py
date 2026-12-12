@@ -1038,8 +1038,8 @@ _LOOP_FEATURES = {
 def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
     """Build a mocked RolloutContext-alike for driving a strategy loop.
 
-    The robot's ``get_observation`` sets the shutdown event on the
-    *num_ticks*-th call, so the loop runs exactly *num_ticks* full ticks, and
+    The engine sets the shutdown event after the
+    *num_ticks*-th autonomous tick. The observation callback
     invokes *on_tick* with the 1-based tick index so tests can inject events
     (keypresses, phase changes) at a chosen tick.
 
@@ -1069,7 +1069,8 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         calls["n"] += 1
         if on_tick is not None:
             on_tick(calls["n"])
-        if calls["n"] >= num_ticks:
+        # Manual phases do not pump policy queries.
+        if calls["n"] > num_ticks:
             shutdown_event.set()
         return {"m.pos": float(calls["n"])}
 
@@ -1083,6 +1084,12 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         return torch.tensor([float(actions["n"])])
 
     engine.get_action.side_effect = _get_action
+
+    def _after_policy_tick(_obs):
+        if calls["n"] >= num_ticks:
+            shutdown_event.set()
+
+    engine.pump_query.side_effect = _after_policy_tick
     dataset = MagicMock()
     dataset.num_episodes = 0
     # A real (non-existent) path so VideoEncodingManager's image-dir cleanup no-ops.

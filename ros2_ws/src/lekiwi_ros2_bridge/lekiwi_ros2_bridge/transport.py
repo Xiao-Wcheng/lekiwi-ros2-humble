@@ -2,6 +2,7 @@
 
 import json
 import zmq
+from .freshness import command_packet, unpack_command
 
 
 class Transport:
@@ -83,9 +84,9 @@ class Transport:
                 except zmq.Again:
                     break
                 try:
-                    parsed = json.loads(data)
-                    if isinstance(parsed, dict):
-                        result.append((name, parsed))
+                    packet = json.loads(data)
+                    parsed, sampled_at = unpack_command(packet, 0.3)
+                    result.append((name, parsed, sampled_at, packet["_lekiwi"]["expires_at"]))
                 except (ValueError, UnicodeError):
                     pass
         return result
@@ -93,9 +94,9 @@ class Transport:
     def flush_commands(self):
         self.external_commands()
 
-    def send_action(self, action):
+    def send_action(self, action, *, sampled_at=None, max_age=0.3, expires_at=None):
         try:
-            self.command.send_string(json.dumps(action, allow_nan=False), zmq.NOBLOCK)
+            self.command.send_string(json.dumps(command_packet(action, sampled_at, max_age, expires_at=expires_at), allow_nan=False), zmq.NOBLOCK)
             return True
         except zmq.Again:
             return False

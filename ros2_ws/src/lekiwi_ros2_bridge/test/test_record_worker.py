@@ -1,4 +1,4 @@
-"""Exercise worker orchestration with substitutes, not real LeRobot compatibility."""
+"""Exercise worker orchestration with offline device and writer substitutes."""
 
 from pathlib import Path
 import runpy
@@ -33,8 +33,10 @@ def worker(tmp_path, monkeypatch):
             self.is_connected = False
             self.is_calibrated = True
             self.calibration = {"calibrated": True}
-            self.action_features = {}
-            self.observation_features = {}
+            arm_keys = ["arm_" + joint + ".pos" for joint in
+                        ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+            self.action_features = dict.fromkeys(arm_keys + ["x.vel", "y.vel", "theta.vel"], float)
+            self.observation_features = self.action_features | {"front": (4, 4, 3), "wrist": (4, 4, 3)}
             self.name = "lekiwi_client"
             self.connect_count = 0
             self.disconnect_count = 0
@@ -71,6 +73,9 @@ def worker(tmp_path, monkeypatch):
 
         @classmethod
         def create(cls, **kwargs):
+            assert kwargs["features"]["action"]["shape"] == (6,)
+            assert kwargs["features"]["observation.state"]["shape"] == (6,)
+            assert not any(name.endswith(".vel") for name in kwargs["features"]["action"]["names"])
             # Retain the observable directory side effect at this external boundary.
             dataset_configs.append(kwargs)
             Path(kwargs["root"]).mkdir(parents=True)
@@ -115,6 +120,12 @@ def worker(tmp_path, monkeypatch):
         client_configs.append(kwargs)
         return config(**kwargs)
 
+    validate_record_rates = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["validate_record_rates"]
+    arm_dataset_features = runpy.run_path(str(
+        Path(__file__).parents[3] / "runtime/lekiwi_recording.py"
+    ))["arm_dataset_features"]
     stubs = {
         "lerobot.configs.video": dict(RGBEncoderConfig=config),
         "lerobot.datasets": dict(LeRobotDataset=Dataset),
@@ -123,7 +134,7 @@ def worker(tmp_path, monkeypatch):
             make_default_processors=make_default_processors,
         ),
         "lerobot.robots.lekiwi": dict(LeKiwiClient=Device, LeKiwiClientConfig=client_config),
-        "lerobot.scripts.lerobot_record": dict(record_loop=None),
+        "lekiwi_recording": dict(arm_dataset_features=arm_dataset_features, record_loop=None, validate_record_rates=validate_record_rates),
         "lerobot.teleoperators.composite": dict(CompositeTeleoperator=CompositeTeleoperator),
         "lerobot.teleoperators.keyboard": dict(KeyboardTeleop=Device, KeyboardTeleopConfig=config),
         "lerobot.teleoperators.so_leader": dict(SO101Leader=Device, SO101LeaderConfig=config),
@@ -161,12 +172,27 @@ def worker(tmp_path, monkeypatch):
     )
 
 
+def send_recording_control(worker, control):
+    if control in ("next", "rerecord", "quit"):
+        if control == "next":
+            worker.keyboard_events["next_requested"] = True
+        elif control == "rerecord":
+            worker.keyboard_events["rerecord_episode"] = True
+        elif control == "quit":
+            worker.keyboard_events["stop_recording"] = True
+        worker.keyboard_events["exit_early"] = True
+    elif control in ("sigint", "sigterm"):
+        sig = getattr(worker.module["signal"], control.upper())
+        worker.handlers[sig](None, None)
+
+
 def install_recording_scenario(worker, monkeypatch, steps):
     """Replace only hardware ticks; keep orchestration and dataset state observable.
 
     Each step is (phase, frame, control). External keys update the listener's
     event dictionary. Like upstream record_loop, the fake consumes exit_early
-    while leaving rerecord/stop decisions for the worker.
+    while leaving rerecord/stop decisions for the worker. The reset loop
+    consumes rerecord without ending the reset.
     """
     remaining = list(steps)
     visits = []
@@ -177,25 +203,22 @@ def install_recording_scenario(worker, monkeypatch, steps):
         expected_phase, frame, control = remaining.pop(0)
         assert phase == expected_phase
         assert not kwargs["events"]["exit_early"], "An earlier key must not skip the next phase"
+        assert not kwargs["events"]["rerecord_episode"], "An earlier R must not reject a later phase"
+        assert not kwargs["events"].get("next_requested", False), "An earlier N must not end a later phase"
         dataset = worker.datasets[0]
         visits.append((phase, tuple(dataset.frames), tuple(dataset.saved_episodes)))
         if phase == "record" and frame is not None:
             dataset.frames.append(frame)
-        if control in ("next", "rerecord", "quit"):
-            worker.keyboard_events["exit_early"] = True
-            if control == "rerecord":
-                worker.keyboard_events["rerecord_episode"] = True
-            elif control == "quit":
-                worker.keyboard_events["stop_recording"] = True
-        elif control == "sigint":
-            worker.handlers[worker.module["signal"].SIGINT](None, None)
-        elif isinstance(control, Exception):
+        if isinstance(control, Exception):
             raise control
+        send_recording_control(worker, control)
+        if kwargs.get("reset_phase") and control == "rerecord":
+            kwargs["events"]["rerecord_episode"] = False
         # A real record_loop notices and clears this flag before returning.
         if kwargs["events"]["exit_early"]:
             kwargs["events"]["exit_early"] = False
 
-    monkeypatch.setattr(sys.modules["lerobot.scripts.lerobot_record"], "record_loop", record_loop)
+    monkeypatch.setattr(sys.modules["lekiwi_recording"], "record_loop", record_loop)
     return remaining, visits
 
 
@@ -221,7 +244,7 @@ def test_record_saves_pending_frames_and_finalizes_on_stop(worker, monkeypatch, 
                 "Original record_loop only checks exit_early inside an episode"
             )
 
-    monkeypatch.setattr(sys.modules["lerobot.scripts.lerobot_record"], "record_loop", record_loop)
+    monkeypatch.setattr(sys.modules["lekiwi_recording"], "record_loop", record_loop)
     worker.module["record"](worker.cfg, 5565, 5566)
     assert worker.lifecycle == ["save", "finalize"]
 
@@ -241,7 +264,7 @@ def test_teleop_stops_without_creating_or_changing_a_dataset(worker, monkeypatch
         worker.handlers[worker.module["signal"].SIGINT](None, None)
         stopped_events.update(kwargs["events"])
 
-    monkeypatch.setattr(sys.modules["lerobot.scripts.lerobot_record"], "record_loop", record_loop)
+    monkeypatch.setattr(sys.modules["lekiwi_recording"], "record_loop", record_loop)
     worker.module["teleop"](worker.cfg, 5565, 5566)
 
     assert stopped_events == dict(stop_recording=True, exit_early=True, rerecord_episode=False)
@@ -253,7 +276,7 @@ def test_teleop_stops_without_creating_or_changing_a_dataset(worker, monkeypatch
         assert not root.exists()
 
 
-def test_next_keeps_current_frames_pending_through_reset_then_starts_next_episode(worker, monkeypatch):
+def test_next_saves_current_episode_before_reset_and_ends_reset_early(worker, monkeypatch):
     worker.cfg.update(episodes=2, reset_time_s=10.0)
     remaining, visits = install_recording_scenario(worker, monkeypatch, [
         ("record", "first", "next"),
@@ -266,7 +289,7 @@ def test_next_keeps_current_frames_pending_through_reset_then_starts_next_episod
     assert not remaining
     assert visits == [
         ("record", (), ()),
-        ("reset", ("first",), ()),
+        ("reset", (), (("first",),)),
         ("record", (), (("first",),)),
     ]
     assert worker.datasets[0].saved_episodes == [("first",), ("second",)]
@@ -275,6 +298,7 @@ def test_next_keeps_current_frames_pending_through_reset_then_starts_next_episod
 
 
 def test_rerecord_discards_final_episode_and_retries_same_saved_episode_index(worker, monkeypatch):
+    worker.cfg["reset_time_s"] = 10.0
     remaining, visits = install_recording_scenario(worker, monkeypatch, [
         ("record", "discard-me", "rerecord"),
         ("reset", None, "next"),
@@ -287,18 +311,21 @@ def test_rerecord_discards_final_episode_and_retries_same_saved_episode_index(wo
     dataset = worker.datasets[0]
     assert dataset.saved_episodes == [("replacement",)]
     assert dataset.discarded_episodes == [("discard-me",)]
-    assert visits[-1] == ("record", (), ())
+    assert visits == [
+        ("record", (), ()),
+        ("reset", (), ()),
+        ("record", (), ()),
+    ]
+    assert worker.lifecycle == ["clear", "save", "finalize"]
     assert dataset.finalized
     assert_recording_resources_closed(worker)
 
 
-def test_rerecord_during_reset_discards_unsaved_episode_before_retry(worker, monkeypatch):
+def test_rerecord_during_reset_preserves_saved_episode_and_does_not_leak(worker, monkeypatch):
     worker.cfg.update(episodes=2, reset_time_s=10.0)
     remaining, _ = install_recording_scenario(worker, monkeypatch, [
-        ("record", "discard-me", None),
+        ("record", "first", None),
         ("reset", None, "rerecord"),
-        ("record", "replacement", None),
-        ("reset", None, None),
         ("record", "second", None),
     ])
 
@@ -306,13 +333,13 @@ def test_rerecord_during_reset_discards_unsaved_episode_before_retry(worker, mon
 
     assert not remaining
     dataset = worker.datasets[0]
-    assert dataset.saved_episodes == [("replacement",), ("second",)]
-    assert dataset.discarded_episodes == [("discard-me",)]
+    assert dataset.saved_episodes == [("first",), ("second",)]
+    assert dataset.discarded_episodes == []
     assert dataset.finalized
     assert_recording_resources_closed(worker)
 
 
-@pytest.mark.parametrize("control", ["quit", "sigint"])
+@pytest.mark.parametrize("control", ["quit", "sigint", "sigterm"])
 def test_quit_saves_partial_episode_skips_reset_and_closes_resources(worker, monkeypatch, control):
     worker.cfg.update(episodes=3, reset_time_s=10.0)
     remaining, visits = install_recording_scenario(worker, monkeypatch, [
@@ -341,17 +368,18 @@ def test_record_loop_failure_finalizes_dataset_and_closes_resources(worker, monk
     assert_recording_resources_closed(worker)
 
 
-def test_quit_during_reset_saves_pending_episode_without_starting_another(worker, monkeypatch):
+@pytest.mark.parametrize("control", ["quit", "sigint", "sigterm"])
+def test_stop_during_reset_preserves_already_saved_episode(worker, monkeypatch, control):
     worker.cfg.update(episodes=3, reset_time_s=10.0)
     remaining, visits = install_recording_scenario(worker, monkeypatch, [
         ("record", "keep-me", None),
-        ("reset", None, "quit"),
+        ("reset", None, control),
     ])
 
     worker.module["record"](worker.cfg, 5565, 5566)
 
     assert not remaining
-    assert visits[-1] == ("reset", ("keep-me",), ())
+    assert visits[-1] == ("reset", (), (("keep-me",),))
     assert worker.datasets[0].saved_episodes == [("keep-me",)]
     assert worker.datasets[0].frames == []
     assert worker.datasets[0].finalized
@@ -376,25 +404,92 @@ def test_quit_during_rerecord_reset_discards_the_rejected_episode(worker, monkey
 
 
 def test_empty_episode_does_not_consume_requested_saved_episode_count(worker, monkeypatch):
-    frames_per_attempt = [None, "first-nonempty"]
-
-    def record_loop(**kwargs):
-        if "dataset" in kwargs:
-            assert frames_per_attempt, "The worker already collected the requested nonempty episode"
-            frame = frames_per_attempt.pop(0)
-            if frame is not None:
-                kwargs["dataset"].frames.append(frame)
-        # N ends an empty recording or any optional reset immediately.
-        worker.keyboard_events["exit_early"] = True
-        kwargs["events"]["exit_early"] = False
-
-    monkeypatch.setattr(sys.modules["lerobot.scripts.lerobot_record"], "record_loop", record_loop)
+    worker.cfg.update(episodes=2, reset_time_s=10.0)
+    remaining, _ = install_recording_scenario(worker, monkeypatch, [
+        ("record", None, "next"),
+        ("record", "first-nonempty", None),
+        ("reset", None, None),
+        ("record", "second-nonempty", None),
+    ])
 
     worker.module["record"](worker.cfg, 5565, 5566)
 
-    assert not frames_per_attempt
-    assert worker.datasets[0].saved_episodes == [("first-nonempty",)]
+    assert not remaining
+    assert worker.datasets[0].saved_episodes == [("first-nonempty",), ("second-nonempty",)]
     assert worker.datasets[0].finalized
+    assert_recording_resources_closed(worker)
+
+
+def test_reset_failure_retains_already_saved_episode(worker, monkeypatch):
+    worker.cfg.update(episodes=2, reset_time_s=10.0)
+    install_recording_scenario(worker, monkeypatch, [
+        ("record", "keep-me", None),
+        ("reset", None, RuntimeError("reset feedback stopped")),
+    ])
+
+    with pytest.raises(RuntimeError, match="reset feedback stopped"):
+        worker.module["record"](worker.cfg, 5565, 5566)
+
+    assert worker.datasets[0].saved_episodes == [("keep-me",)]
+    assert worker.lifecycle == ["save", "finalize"]
+    assert_recording_resources_closed(worker)
+
+
+def test_save_failure_does_not_reset_or_retry(worker, monkeypatch):
+    worker.cfg.update(episodes=2, reset_time_s=10.0)
+    _, visits = install_recording_scenario(worker, monkeypatch, [
+        ("record", "pending", None),
+        ("reset", None, None),
+    ])
+
+    def failed_save(dataset):
+        worker.lifecycle.append("save failed")
+        raise OSError("disk is full")
+
+    monkeypatch.setattr(sys.modules["lerobot.datasets"].LeRobotDataset, "save_episode", failed_save)
+    with pytest.raises(OSError, match="disk is full"):
+        worker.module["record"](worker.cfg, 5565, 5566)
+
+    assert visits == [("record", (), ())]
+    assert worker.lifecycle == ["save failed", "finalize"]
+    assert worker.datasets[0].saved_episodes == []
+    assert_recording_resources_closed(worker)
+
+
+@pytest.mark.parametrize("control", ["next", "rerecord", "quit", "sigint", "sigterm"])
+def test_controls_during_save_do_not_invalidate_commit_or_contaminate_next_take(
+    worker, monkeypatch, control,
+):
+    worker.cfg.update(episodes=2, reset_time_s=10.0)
+    should_stop = control in ("quit", "sigint", "sigterm")
+    _, visits = install_recording_scenario(worker, monkeypatch, [
+        ("record", "first", None),
+        ("reset", None, None),
+        ("record", "second", None),
+    ])
+    dataset_type = sys.modules["lerobot.datasets"].LeRobotDataset
+    save_episode = dataset_type.save_episode
+
+    def save_with_control(dataset):
+        if not dataset.saved_episodes:
+            send_recording_control(worker, control)
+        save_episode(dataset)
+
+    monkeypatch.setattr(dataset_type, "save_episode", save_with_control)
+    worker.module["record"](worker.cfg, 5565, 5566)
+
+    if should_stop:
+        assert visits == [("record", (), ())]
+        assert worker.datasets[0].saved_episodes == [("first",)]
+        assert worker.lifecycle == ["save", "finalize"]
+    else:
+        assert visits == [
+            ("record", (), ()),
+            ("reset", (), (("first",),)),
+            ("record", (), (("first",),)),
+        ]
+        assert worker.datasets[0].saved_episodes == [("first",), ("second",)]
+        assert worker.lifecycle == ["save", "save", "finalize"]
     assert_recording_resources_closed(worker)
 
 
@@ -411,7 +506,7 @@ def test_sigint_during_listener_startup_does_not_create_dataset(worker, monkeypa
         sys.modules["lerobot.utils.keyboard_input"], "init_keyboard_listener", init_keyboard_listener,
     )
     monkeypatch.setattr(
-        sys.modules["lerobot.scripts.lerobot_record"], "record_loop", lambda **kwargs: visits.append(kwargs),
+        sys.modules["lekiwi_recording"], "record_loop", lambda **kwargs: visits.append(kwargs),
     )
 
     worker.module["record"](worker.cfg, 5565, 5566)

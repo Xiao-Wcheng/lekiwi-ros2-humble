@@ -33,6 +33,7 @@ from lerobot.teleoperators import Teleoperator
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
+from lerobot.utils.errors import ActionDispatchCancelled
 from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import log_visualization_data
@@ -519,7 +520,8 @@ def send_next_action(
     This is the strategy's dispatch boundary: it checks permission before
     pulling and sending, clears interpolation on a
     denial, performs a supported local hold, acknowledges it, and notifies the
-    engine after dispatch. A direct ``get_action`` call does not replace it.
+    engine after dispatch. Shutdown cancels the pending target and clears buffered
+    motion. A direct ``get_action`` call does not replace these checks.
 
     When *timer* is given, the engine pull and the robot send are timed as the
     ``infer`` and ``send`` steps of its cadence summary, and a tick with no action
@@ -538,30 +540,49 @@ def send_next_action(
     # ``timer.section`` verbatim when no timer was passed.
     section = timer.section if timer is not None else contextlib.nullcontext
 
+    def check_shutdown() -> None:
+        if ctx.runtime.shutdown_event.is_set():
+            raise ActionDispatchCancelled
+
     def hold() -> None:
+        check_shutdown()
         if wrapper.supports_hold:
             wrapper.hold()
 
     predictions: list[PolicyPrediction] = []
 
-    # The gate/hold/acknowledge order is shared with other control loops through
-    # ``lerobot.inference``; this helper adds the frame, processor and cadence stats.
-    interp = next_interpolated_action(
-        engine,
-        interpolator,
-        lambda: build_dataset_frame(ctx.data.dataset_features, obs_processed, prefix=OBS_STR),
-        hold=hold,
-        timer=timer,
-        on_prediction=predictions.append,
-    )
-    if interp is None:
-        return None
-
-    if len(interp) != len(ordered_keys):
-        raise ValueError(f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})")
-    action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
-    with section("send"):
-        processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
-        if not commit_action(engine, interpolator, lambda: wrapper.send_action(processed), hold=hold):
+    try:
+        check_shutdown()
+        # Shared engine gates preserve planner and fault hold/acknowledgment behavior.
+        interp = next_interpolated_action(
+            engine,
+            interpolator,
+            lambda: build_dataset_frame(ctx.data.dataset_features, obs_processed, prefix=OBS_STR),
+            hold=hold,
+            timer=timer,
+            on_prediction=predictions.append,
+        )
+        check_shutdown()
+        if interp is None:
             return None
+
+        if len(interp) != len(ordered_keys):
+            raise ValueError(f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})")
+        action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
+        with section("send"):
+            processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
+
+            def send() -> None:
+                check_shutdown()
+                wrapper.send_action(processed)
+
+            if not commit_action(engine, interpolator, send, hold=hold):
+                return None
+    except ActionDispatchCancelled:
+        interpolator.reset()
+        if engine.control_thread_owns_policy:
+            engine.reset()
+        else:
+            engine.pause()
+        return None
     return create_transition(action=action_dict, prediction=predictions[-1] if predictions else None)

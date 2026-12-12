@@ -22,6 +22,7 @@ from threading import Lock
 from typing import Any
 
 from lerobot.robots import Robot
+from lerobot.utils.errors import ActionDispatchCancelled
 
 
 class ThreadSafeRobot:
@@ -50,18 +51,23 @@ class ThreadSafeRobot:
     def get_observation(self) -> dict[str, Any]:
         with self._lock:
             sampled_at = time.monotonic()
-            observation = self._robot.get_observation()
-            self._observed_positions = {
-                key: float(observation[key])
-                for key in self.action_features
-                if key.endswith(".pos") and key in observation
-            }
-            self._observation_time = sampled_at
-            return observation
+            try:
+                observation = self._robot.get_observation()
+                self._observed_positions = {
+                    key: float(observation[key])
+                    for key in self.action_features
+                    if key.endswith(".pos") and key in observation
+                }
+                # Remote clients may serve bounded cached packets. Preserve their source sampling time.
+                self._observation_time = min(sampled_at, getattr(self._robot, "last_observation_at", sampled_at))
+                return observation
+            except Exception as exc:
+                self._record_hardware_failure("get_observation", exc)
+                raise
 
     @property
     def observation_time(self) -> float | None:
-        """Client monotonic sample bound for the last read, before hardware/camera waits."""
+        """Monotonic source sample bound; reading cached data never makes it newer."""
         with self._lock:
             return self._observation_time
 
@@ -72,18 +78,33 @@ class ThreadSafeRobot:
                 if self._position_hold_enabled:
                     self._last_applied_action = self._validated_positions(applied_action)
                 return applied_action
+            except ActionDispatchCancelled:
+                # The driver cancelled before I/O, so configured homing remains available.
+                raise
             except Exception as exc:
                 self._record_hardware_failure("send_action", exc)
                 raise
 
+    def stop_base(self) -> None:
+        """Send the base stop under the hardware lock."""
+        stop_base = getattr(self._robot, "stop_base", None)
+        if not callable(stop_base):
+            raise NotImplementedError("This robot does not support a base stop")
+        with self._lock:
+            try:
+                stop_base()
+            except Exception as exc:
+                self._record_hardware_failure("stop_base", exc)
+                raise
+
     def _record_hardware_failure(self, operation: str, error: Exception) -> None:
-        # Caller owns the I/O lock. Failed commands prohibit further shutdown movement.
+        # Caller owns the I/O lock. Failed I/O prohibits further shutdown movement.
         if self._hardware_failure is None:
             self._hardware_failure = f"{operation}: {type(error).__name__}: {error}"
 
     @property
     def hardware_failure(self) -> str | None:
-        """First command/hold failure; never cleared by inference reset."""
+        """First observation/command/hold failure; never cleared by inference reset."""
         with self._lock:
             return self._hardware_failure
 

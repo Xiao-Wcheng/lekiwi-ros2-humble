@@ -21,9 +21,9 @@ def ready():
 
 def test_no_action_before_observation_or_user_command():
     c = Controller()
-    assert c.action(10.0) is None
+    assert c.action(10.0) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
     c.observe(observation(), 10.0)
-    assert c.action(10.0) is None
+    assert c.action(10.0) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
 
 def test_twist_units_limits_and_fresh_observation_required():
@@ -34,7 +34,7 @@ def test_twist_units_limits_and_fresh_observation_required():
     assert action["x.vel"] == 0.1
     assert action["arm_gripper.pos"] == 60.0
     assert c.action(10.4)["x.vel"] == 0.0
-    assert c.action(10.6) is None
+    assert c.action(10.6) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
     with pytest.raises(ValueError):
         c.twist(float("nan"), 0.0, 0.0, 11.0)
 
@@ -67,7 +67,7 @@ def test_source_switch_flushes_stale_commands_and_estop_latches():
     assert not c.external("record", observation() | {"x.vel": 0.2}, 10.3)
     c.estop(False, 10.3)
     assert c.mode == "ros"
-    assert c.action(10.3) is None
+    assert c.action(10.3) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
 
 def test_external_command_is_atomic_and_all_fields_finite():
@@ -150,13 +150,13 @@ def test_arm_homing_requires_policy_ownership_fresh_observation_and_released_est
     c.observe(observation(), 10.0)
     assert not c.external("record", homing, 10.1)
     assert not c.external("policy", homing, 10.6)
-    assert c.action(10.6) is None
+    assert c.action(10.6) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
     c.observe(observation(), 10.7)
     c.estop(True, 10.7)
     assert not c.external("policy", homing, 10.7)
     c.estop(False, 10.8)
     assert not c.external("policy", homing, 10.8)
-    assert c.action(10.8) is None
+    assert c.action(10.8) == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
 
 def test_observation_parser_rejects_bad_frames_and_nonfinite_state():
