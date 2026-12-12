@@ -43,6 +43,7 @@ class Controller:
                 raise ValueError("Timeouts and speed limits must be positive")
         self.command_timeout, self.observation_timeout = command_timeout, observation_timeout
         self.max_linear, self.max_angular_deg = max_linear, max_angular_deg
+        self.command_expires_at = float("-inf")
         self.mode, self.stopped = "ros", False
         self.state, self.observed_at = None, float("-inf")
         self.goals, self.velocity, self.commanded_at = {}, (0.0, 0.0, 0.0), float("-inf")
@@ -76,6 +77,7 @@ class Controller:
         self._ros_command(now)
         velocity = self._limited(x, y, math.degrees(finite(angular_radians)))
         self.velocity, self.commanded_at, self.armed = velocity, now, True
+        self.command_expires_at = now + self.command_timeout
 
     def arm(self, names, positions, now):
         self._ros_command(now)
@@ -105,15 +107,35 @@ class Controller:
         self.goals = {k: self.state[k] for k in POSITION_KEYS} if self.state else {}
         self.armed = self.state is not None
 
-    def external(self, source, data, now):
+    def external(self, source, data, now, *, sampled_at=None, expires_at=None):
+        sampled_at = now if sampled_at is None else sampled_at
         if (
-            self.mode != source
+            not isinstance(sampled_at, (int, float))
+            or isinstance(sampled_at, bool)
+            or not math.isfinite(sampled_at)
+            or now - sampled_at < -1e-6
+            or now - sampled_at > self.command_timeout
+            or self.mode != source
             or self.stopped
             or self.state is None
             or now - self.observed_at > self.observation_timeout
         ):
             return False
+        expires_at = sampled_at + self.command_timeout if expires_at is None else expires_at
+        if (isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+                or not math.isfinite(expires_at) or expires_at <= sampled_at or now > expires_at):
+            return False
+        expires_at = min(expires_at, sampled_at + self.command_timeout)
         try:
+            if source == "policy" and isinstance(data, dict) and data.keys() == set(VELOCITY_KEYS):
+                if any(finite(value) != 0.0 for value in data.values()):
+                    return False
+                # A policy stop retires queued targets and carries no arm lease.
+                self.goals.clear()
+                self.velocity = (0.0, 0.0, 0.0)
+                self.commanded_at = self.command_expires_at = float("-inf")
+                self.armed = False
+                return True
             # Official policy teardown homes only the six arm positions. Accept
             # that exact payload in policy mode and stop the base during homing.
             if source == "policy" and isinstance(data, dict) and set(data) == set(POSITION_KEYS):
@@ -125,7 +147,8 @@ class Controller:
         except (ValueError, TypeError, KeyError):
             return False
         self.goals = {k: clean[k] for k in POSITION_KEYS}
-        self.velocity, self.commanded_at, self.armed = velocity, now, True
+        self.velocity, self.commanded_at, self.armed = velocity, sampled_at, True
+        self.command_expires_at = expires_at
         return True
 
     def estop(self, enabled, now):
@@ -139,11 +162,18 @@ class Controller:
 
     def action(self, now):
         if self.state is None or now - self.observed_at > self.observation_timeout or not self.armed:
-            return None
+            # A base stop needs no position estimate; never replay stale arm goals.
+            return dict.fromkeys(VELOCITY_KEYS, 0.0)
+        if self.mode != "ros" and math.isfinite(self.commanded_at) and now > self.command_expires_at:
+            # A source lease covers its arm target as well as its base velocity.
+            # Park once at measured positions; never renew an unseen old target.
+            self.goals = {key: self.state[key] for key in self.goals}
+            self.velocity, self.commanded_at = (0.0, 0.0, 0.0), float("-inf")
+            self.command_expires_at = float("-inf")
         positions = {k: self.state[k] for k in POSITION_KEYS} if self.stopped else self.goals.copy()
         velocity = (
             self.velocity
-            if not self.stopped and now - self.commanded_at <= self.command_timeout
+            if not self.stopped and now <= self.command_expires_at
             else (0.0, 0.0, 0.0)
         )
         return positions | dict(zip(VELOCITY_KEYS, velocity))

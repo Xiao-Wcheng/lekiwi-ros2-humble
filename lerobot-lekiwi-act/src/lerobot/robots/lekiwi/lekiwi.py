@@ -16,6 +16,7 @@
 
 import logging
 import time
+from contextlib import ExitStack
 from functools import cached_property
 from typing import Any
 
@@ -80,6 +81,9 @@ class LeKiwi(Robot):
                 "The host/client transport only carries color frames."
             )
         self.cameras = make_cameras_from_configs(config.cameras)
+        self._base_stop_confirmed = False
+        self._base_stop_failed = False
+        self._confirmed_arm_holds: set[str] = set()
 
     @property
     def _state_ft(self) -> dict[str, type]:
@@ -117,18 +121,31 @@ class LeKiwi(Robot):
         return self.bus.is_connected and all(cam.is_connected for cam in self.cameras.values())
 
     @check_if_already_connected
-    def connect(self, calibrate: bool = True) -> None:
-        self.bus.connect()
-        if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
-            self.calibrate()
-
-        for cam in self.cameras.values():
-            cam.connect()
-
-        self.configure()
+    def connect(self, calibrate: bool = True, *, allow_calibration_prompt: bool = True) -> None:
+        # Open only the port first. An unavailable arm must not prevent us from
+        # stopping responsive wheels that retained a powered velocity command.
+        self.bus.connect(handshake=False)
+        try:
+            self.stop_base()
+            self.bus._handshake()
+            if calibrate and not self.is_calibrated:
+                if not allow_calibration_prompt:
+                    raise ValueError("Motor calibration does not match the saved LeKiwi file. Check it before starting real mode.")
+                logger.info(
+                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+                )
+                self.calibrate()
+            for cam in self.cameras.values():
+                cam.connect()
+            self.configure()
+        except BaseException as error:
+            # Preserve the startup cause while releasing every partially opened
+            # resource. disconnect also attempts wheel torque-off if stop fails.
+            try:
+                self.disconnect()
+            except BaseException as cleanup_error:
+                error.add_note(f"Startup cleanup also failed: {cleanup_error}")
+            raise
         logger.info(f"{self} connected.")
 
     @property
@@ -160,6 +177,7 @@ class LeKiwi(Robot):
         print("Calibration saved to", self.calibration_fpath)
 
     def configure(self):
+        self._confirmed_arm_holds = set()
         # Set-up arm actuators (position mode)
         # We assume that at connection time, arm is in a rest position,
         # and torque can be safely disabled to run calibration.
@@ -173,9 +191,28 @@ class LeKiwi(Robot):
             self.bus.write("I_Coefficient", name, 0)
             self.bus.write("D_Coefficient", name, 32)
 
-        self.bus.set_operating_mode("velocity", self.base_motors)
-
+        if self.base_motors:
+            self.bus.set_operating_mode("velocity", self.base_motors)
+            # Configuration/mode writes can change retained state; confirm
+            # stationary wheels again before any torque is enabled.
+            self.stop_base()
+        present = self.bus.sync_read("Present_Position", self.arm_motors, normalize=False)
+        self._seed_arm_hold(present)
         self.bus.enable_torque()
+
+    def _seed_arm_hold(self, present: dict[str, int | float]) -> None:
+        # Raw encoder feedback and raw goals share units. Unicast writes receive
+        # servo acknowledgements; readback catches a silently retained old goal.
+        # This happens once while torque is off, not in the following loop.
+        for motor in self.arm_motors:
+            value = present[motor]
+            for attempt in range(3):
+                try:
+                    self._write_confirmed_goal("Goal_Position", motor, value)
+                    break
+                except (ConnectionError, RuntimeError):
+                    if attempt == 2:
+                        raise
 
     def setup_motors(self) -> None:
         self.bus.setup_motors([*reversed(self.arm_motors), *reversed(self.base_motors)])
@@ -310,7 +347,7 @@ class LeKiwi(Robot):
         }  # m/s and deg/s
 
     @check_if_not_connected
-    def get_observation(self) -> RobotObservation:
+    def get_observation(self, *, include_cameras: bool = True) -> RobotObservation:
         # Read actuators position for arm and vel for base
         start = time.perf_counter()
         arm_pos = self.bus.sync_read(
@@ -333,13 +370,14 @@ class LeKiwi(Robot):
         dt_ms = (time.perf_counter() - start) * 1e3
         logger.debug(f"{self} read state: {dt_ms:.1f}ms")
 
-        # Capture images from cameras
-        for cam_key, cam in self.cameras.items():
-            start = time.perf_counter()
-            obs_dict[cam_key] = cam.read_latest()
-            dt_ms = (time.perf_counter() - start) * 1e3
-            logger.debug(f"{self} read {cam_key}: {dt_ms:.1f}ms")
-
+        # The host can sample actuators without waiting for camera I/O.
+        if include_cameras:
+            # Capture images from cameras
+            for cam_key, cam in self.cameras.items():
+                start = time.perf_counter()
+                obs_dict[cam_key] = cam.read_latest()
+                dt_ms = (time.perf_counter() - start) * 1e3
+                logger.debug(f"{self} read {cam_key}: {dt_ms:.1f}ms")
         return obs_dict
 
     @check_if_not_connected
@@ -357,42 +395,109 @@ class LeKiwi(Robot):
             RobotAction: the action sent to the motors, potentially clipped.
         """
 
+        if getattr(self, "_base_stop_failed", False):
+            # No new motion may bypass a previously unconfirmed stop.
+            self.stop_base()
         arm_goal_pos = {k: v for k, v in action.items() if k.endswith(".pos")}
         base_goal_vel = {k: v for k, v in action.items() if k.endswith(".vel")}
-
         base_wheel_goal_vel = self._body_to_wheel_raw(
             base_goal_vel["x.vel"], base_goal_vel["y.vel"], base_goal_vel["theta.vel"]
         )
-
-        # Cap goal position when too far away from present position.
-        # /!\ Slower fps expected due to reading from the follower.
-        if self.config.max_relative_target is not None:
-            present_pos = self.bus.sync_read(
-                "Present_Position", self.arm_motors, num_retry=self.config.num_read_retries
-            )
-            # `arm_goal_pos` is keyed with the ".pos" suffix, `present_pos` with bare motor names.
-            goal_present_pos = {
-                key: (g_pos, present_pos[key.removesuffix(".pos")]) for key, g_pos in arm_goal_pos.items()
-            }
-            arm_safe_goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
-            arm_goal_pos = arm_safe_goal_pos
-
-        # Send goal position to the actuators
-        arm_goal_pos_raw = {k.replace(".pos", ""): v for k, v in arm_goal_pos.items()}
-        self.bus.sync_write("Goal_Position", arm_goal_pos_raw)
-        self.bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
-
+        if not any(base_wheel_goal_vel.values()) and not getattr(self, "_base_stop_confirmed", False):
+            # Verify stop transitions once; steady zero adds no serial reads.
+            self.stop_base()
+        if arm_goal_pos:
+            if self.config.max_relative_target is not None:
+                present_pos = self.bus.sync_read(
+                    "Present_Position", self.arm_motors, num_retry=self.config.num_read_retries
+                )
+                goal_present_pos = {
+                    key: (goal, present_pos[key.removesuffix(".pos")]) for key, goal in arm_goal_pos.items()
+                }
+                arm_goal_pos = ensure_safe_goal_position(goal_present_pos, self.config.max_relative_target)
+            motor_goals = {key.removesuffix(".pos"): value for key, value in arm_goal_pos.items()}
+            # Invalidate before a possibly partial broadcast.
+            self._confirmed_arm_holds.difference_update(motor_goals)
+            self.bus.sync_write("Goal_Position", motor_goals)
+        if any(base_wheel_goal_vel.values()):
+            self._base_stop_confirmed = False
+            self.bus.sync_write("Goal_Velocity", base_wheel_goal_vel)
         return {**arm_goal_pos, **base_goal_vel}
 
-    def stop_base(self):
-        self.bus.sync_write("Goal_Velocity", dict.fromkeys(self.base_motors, 0), num_retry=5)
-        logger.info("Base motors stopped")
+    def _write_confirmed_goal(self, register: str, motor: str, value: int | float) -> None:
+        self.bus.write(register, motor, value, normalize=False)
+        actual = self.bus.read(register, motor, normalize=False)
+        if actual != value:
+            raise RuntimeError(f"{register} readback for {motor}: wanted {value}, got {actual}")
 
-    @check_if_not_connected
+    def stop_motion(self) -> None:
+        """Stop the wheels and retire arm goals using fresh local encoder positions."""
+        failures = {}
+        try:
+            self.stop_base()
+        except (OSError, RuntimeError) as exc:
+            failures["base"] = exc
+
+        # Retry only unconfirmed joints. A confirmed hold stays at its captured
+        # position even if the mechanism drifts or another motor is unavailable.
+        for motor in self.arm_motors:
+            if motor in self._confirmed_arm_holds:
+                continue
+            try:
+                position = self.bus.read("Present_Position", motor, normalize=False)
+                self._write_confirmed_goal("Goal_Position", motor, position)
+            except (OSError, RuntimeError) as exc:
+                failures[motor] = exc
+            else:
+                self._confirmed_arm_holds.add(motor)
+
+        if failures:
+            details = "; ".join(f"{motor}: {exc}" for motor, exc in failures.items())
+            raise RuntimeError(f"Motion stop unconfirmed ({details})") from next(iter(failures.values()))
+
+    def stop_base(self):
+        if not self.base_motors:
+            return
+        self._base_stop_confirmed = False
+        self._base_stop_failed = True
+        failed = {}
+        for motor in self.base_motors:
+            for attempt in range(3):
+                try:
+                    self._write_confirmed_goal("Goal_Velocity", motor, 0)
+                    break
+                except (ConnectionError, RuntimeError) as exc:
+                    if attempt == 2:
+                        failed[motor] = exc
+        # Attempt every wheel even if another is offline. A failed stop must
+        # propagate so callers cannot treat the base as safely stopped.
+        if failed:
+            raise RuntimeError(
+                "Goal_Velocity stop unconfirmed for " + ", ".join(failed)
+            ) from next(iter(failed.values()))
+        self._base_stop_confirmed = True
+        self._base_stop_failed = False
+        logger.debug("Base zero velocity confirmed")
+
     def disconnect(self):
-        self.stop_base()
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
+        # A camera can fail after the motor bus connected. Aggregate is_connected
+        # is false then, but every successfully opened resource still needs cleanup.
+        with ExitStack() as cleanup:
+            for cam in self.cameras.values():
+                if cam.is_connected:
+                    cleanup.callback(cam.disconnect)
+            if self.bus.is_connected:
+                cleanup.callback(self.bus.disconnect, self.config.disable_torque_on_disconnect)
+                try:
+                    self.stop_base()
+                except Exception:
+                    # Even a session configured to keep arm torque must not
+                    # leave an unconfirmed wheel command powered on shutdown.
+                    try:
+                        if self.base_motors:
+                            self.bus.disable_torque(self.base_motors, num_retry=2)
+                    except Exception:
+                        logger.exception("Wheel torque release also failed during disconnect")
+                    raise
 
         logger.info(f"{self} disconnected.")

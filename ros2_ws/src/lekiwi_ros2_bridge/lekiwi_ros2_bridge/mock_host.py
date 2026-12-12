@@ -1,4 +1,4 @@
-"""Synthetic host with the exact upstream wire protocol. Contains no hardware imports."""
+"""Synthetic host with the repository timestamped wire protocol. Contains no hardware imports."""
 
 import json
 import signal
@@ -6,7 +6,8 @@ import time
 import cv2
 import numpy as np
 import zmq
-from .core import POSITION_KEYS
+from .freshness import stamp, unpack_command
+from .core import finite, POSITION_KEYS, VELOCITY_KEYS
 
 
 def main():
@@ -30,17 +31,29 @@ def main():
     rgb[:, :, 0] = 180
     rgb[:, :160, 1] = 100
     jpeg = cv2.imencode(".jpg", rgb)[1].tobytes()
-    last_command = time.monotonic()
+    command_deadline = time.monotonic()
     try:
         while not stopped:
             while command.poll(0):
-                state.update(command.recv_json())
-                last_command = time.monotonic()
-            if time.monotonic() - last_command > 0.5:
+                try:
+                    packet = command.recv_json()
+                    action, _ = unpack_command(packet, .5)
+                    if not set(VELOCITY_KEYS) <= set(action) or set(action) - set(POSITION_KEYS + VELOCITY_KEYS):
+                        raise ValueError("Invalid synthetic host action keys")
+                    action = {key: finite(value) for key, value in action.items()}
+                    if "arm_gripper.pos" in action and not 0 <= action["arm_gripper.pos"] <= 100:
+                        raise ValueError("Invalid gripper target")
+                except (ValueError, UnicodeError):
+                    command_deadline = float("-inf")
+                    state.update({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
+                    continue
+                state.update(action)
+                command_deadline = packet["_lekiwi"]["expires_at"]
+            if time.monotonic() > command_deadline:
                 state.update({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
             try:
                 observation.send_multipart(
-                    [json.dumps(state | {"_cams": ["front", "wrist"]}).encode(), jpeg, jpeg], zmq.NOBLOCK
+                    [json.dumps(state | {"_cams": ["front", "wrist"], "_lekiwi": stamp()}).encode(), jpeg, jpeg], zmq.NOBLOCK
                 )
             except zmq.Again:
                 pass

@@ -19,8 +19,12 @@ class TaskManager:
         teleop_ports=(5585, 5586),
         policy_ports=(5575, 5576),
     ):
-        self.python, self.runner, self.config = python, runner, config
-        self.log_dir = Path(log_dir)
+        # Capture invocation paths before the child changes to the ROS workspace.
+        # abspath keeps a virtualenv interpreter symlink inside its environment.
+        self.python = os.path.abspath(os.path.expanduser(python)) if python else python
+        self.runner = os.path.abspath(os.path.expanduser(runner)) if runner else runner
+        self.config = os.path.abspath(os.path.expanduser(config))
+        self.log_dir = Path(os.path.abspath(os.path.expanduser(log_dir)))
         self.ports = {"record": record_ports, "teleop": teleop_ports, "policy": policy_ports}
         self.proc = None
         self.mode, self.stopping_at, self.log, self.log_path = None, None, None, None

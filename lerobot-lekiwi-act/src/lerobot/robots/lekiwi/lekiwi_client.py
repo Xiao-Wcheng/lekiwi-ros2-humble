@@ -16,6 +16,9 @@
 
 import json
 import logging
+import time
+import math
+from collections.abc import Callable
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -25,7 +28,7 @@ import numpy as np
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
-from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.errors import ActionDispatchCancelled, DeviceNotConnectedError
 from lerobot.utils.import_utils import _zmq_available, require_package
 
 if TYPE_CHECKING or _zmq_available:
@@ -35,6 +38,12 @@ else:
 
 from ..robot import Robot
 from .config_lekiwi import LeKiwiClientConfig
+from .freshness import command_packet, source_time
+
+
+ARM_KEYS = ("arm_shoulder_pan.pos", "arm_shoulder_lift.pos", "arm_elbow_flex.pos",
+            "arm_wrist_flex.pos", "arm_wrist_roll.pos", "arm_gripper.pos")
+BASE_KEYS = ("x.vel", "y.vel", "theta.vel")
 
 
 class LeKiwiClient(Robot):
@@ -49,6 +58,15 @@ class LeKiwiClient(Robot):
         self.config = config
         self.id = config.id
         self.robot_type = config.type
+        if not isinstance(config.arm_only, bool):
+            raise ValueError("arm_only must be a bool")
+        self._base_action_provider: Callable[[], dict[str, float]] | None = None
+        self._stop_requested: Callable[[], bool] | None = None
+        if (isinstance(config.observation_timeout_s, bool)
+                or not isinstance(config.observation_timeout_s, (int, float))
+                or not math.isfinite(config.observation_timeout_s)
+                or config.observation_timeout_s <= 0):
+            raise ValueError("observation_timeout_s must be finite and positive")
 
         depth_cameras = [name for name, cfg in config.cameras.items() if getattr(cfg, "use_depth", False)]
         if depth_cameras:
@@ -71,26 +89,14 @@ class LeKiwiClient(Robot):
         self.last_frames: dict[str, np.ndarray] = {}
 
         self.last_remote_state: RobotObservation = {}
+        self.last_observation_at = float("-inf")
 
         self._is_connected = False
         self.logs: dict[str, float] = {}
 
     @cached_property
     def _state_ft(self) -> dict[str, type]:
-        return dict.fromkeys(
-            (
-                "arm_shoulder_pan.pos",
-                "arm_shoulder_lift.pos",
-                "arm_elbow_flex.pos",
-                "arm_wrist_flex.pos",
-                "arm_wrist_roll.pos",
-                "arm_gripper.pos",
-                "x.vel",
-                "y.vel",
-                "theta.vel",
-            ),
-            float,
-        )
+        return dict.fromkeys(ARM_KEYS if self.config.arm_only else ARM_KEYS + BASE_KEYS, float)
 
     @cached_property
     def _state_order(self) -> tuple[str, ...]:
@@ -123,23 +129,26 @@ class LeKiwiClient(Robot):
 
         zmq = self._zmq
         self.zmq_context = zmq.Context()
-        self.zmq_cmd_socket = self.zmq_context.socket(zmq.PUSH)
-        zmq_cmd_locator = f"tcp://{self.remote_ip}:{self.port_zmq_cmd}"
-        self.zmq_cmd_socket.connect(zmq_cmd_locator)
-        self.zmq_cmd_socket.setsockopt(zmq.CONFLATE, 1)
-
-        self.zmq_observation_socket = self.zmq_context.socket(zmq.PULL)
-        zmq_observations_locator = f"tcp://{self.remote_ip}:{self.port_zmq_observations}"
-        self.zmq_observation_socket.connect(zmq_observations_locator)
-        # CONFLATE does not support multipart messages; a small receive queue plus
-        # the existing drain-to-latest loop keeps newest-only semantics.
-        self.zmq_observation_socket.setsockopt(zmq.RCVHWM, 2)
-
-        poller = zmq.Poller()
-        poller.register(self.zmq_observation_socket, zmq.POLLIN)
-        socks = dict(poller.poll(self.connect_timeout_s * 1000))
-        if self.zmq_observation_socket not in socks or socks[self.zmq_observation_socket] != zmq.POLLIN:
-            raise DeviceNotConnectedError("Timeout waiting for LeKiwi Host to connect expired.")
+        self.last_frames, self.last_remote_state = {}, {}
+        self.last_observation_at = float("-inf")
+        try:
+            self.zmq_cmd_socket = self.zmq_context.socket(zmq.PUSH)
+            self.zmq_cmd_socket.setsockopt(zmq.LINGER, 0)
+            self.zmq_cmd_socket.setsockopt(zmq.CONFLATE, 1)
+            self.zmq_cmd_socket.connect(f"tcp://{self.remote_ip}:{self.port_zmq_cmd}")
+            self.zmq_observation_socket = self.zmq_context.socket(zmq.PULL)
+            self.zmq_observation_socket.setsockopt(zmq.LINGER, 0)
+            # CONFLATE cannot handle multipart; drain a small receive queue to its newest packet.
+            self.zmq_observation_socket.setsockopt(zmq.RCVHWM, 2)
+            self.zmq_observation_socket.connect(f"tcp://{self.remote_ip}:{self.port_zmq_observations}")
+            poller = zmq.Poller()
+            poller.register(self.zmq_observation_socket, zmq.POLLIN)
+            socks = dict(poller.poll(self.connect_timeout_s * 1000))
+            if socks.get(self.zmq_observation_socket) != zmq.POLLIN:
+                raise DeviceNotConnectedError("Timeout waiting for LeKiwi Host to connect expired.")
+        except BaseException:
+            self._close_transport()
+            raise
 
         self._is_connected = True
 
@@ -155,18 +164,14 @@ class LeKiwiClient(Robot):
         poller = zmq.Poller()
         poller.register(self.zmq_observation_socket, zmq.POLLIN)
 
-        try:
-            socks = dict(poller.poll(self.polling_timeout_ms))
-        except zmq.ZMQError as e:
-            logging.error(f"ZMQ polling error: {e}")
-            return None
+        socks = dict(poller.poll(self.polling_timeout_ms))
 
         if self.zmq_observation_socket not in socks:
             logging.info("No new data available within timeout.")
             return None
 
         last_msg = None
-        while True:
+        for _ in range(16):
             try:
                 msg = self.zmq_observation_socket.recv_multipart(zmq.NOBLOCK)
                 last_msg = msg
@@ -181,13 +186,22 @@ class LeKiwiClient(Robot):
     def _parse_observation(self, frames: list[bytes]) -> RobotObservation | None:
         """Parses a multipart observation: JSON header + one raw JPEG frame per camera."""
         try:
+            if not frames:
+                raise ValueError("Empty observation")
             header = json.loads(frames[0])
+            if not isinstance(header, dict):
+                raise ValueError("Observation header must be an object")
             cam_names = header.pop("_cams")
+            if (not isinstance(cam_names, list)
+                    or any(not isinstance(name, str) or not name for name in cam_names)
+                    or len(set(cam_names)) != len(cam_names)
+                    or len(frames) != len(cam_names) + 1):
+                raise ValueError("Invalid camera list or multipart frame count")
             observation: RobotObservation = header
             for cam_name, jpeg in zip(cam_names, frames[1:], strict=True):
                 observation[cam_name] = jpeg
             return observation
-        except (json.JSONDecodeError, KeyError, ValueError) as e:
+        except (KeyError, ValueError, TypeError) as e:
             logging.error(f"Error decoding observation: {e}")
             return None
 
@@ -205,20 +219,28 @@ class LeKiwiClient(Robot):
     ) -> tuple[dict[str, np.ndarray], RobotObservation]:
         """Extracts frames, and state from the parsed observation."""
 
-        flat_state = {key: observation.get(key, 0.0) for key in self._state_order}
+        flat_state = {}
+        for key in ARM_KEYS + BASE_KEYS:
+            value = observation[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"Invalid feedback: {key}")
+            flat_state[key] = float(value)
+        if not 0 <= flat_state["arm_gripper.pos"] <= 100:
+            raise ValueError("Gripper feedback must be in [0,100]")
 
         state_vec = np.array([flat_state[key] for key in self._state_order], dtype=np.float32)
 
-        obs_dict: RobotObservation = {**flat_state, OBS_STATE: state_vec}
+        obs_dict: RobotObservation = {**{key: flat_state[key] for key in self._state_order}, OBS_STATE: state_vec}
 
         # Decode images
         current_frames: dict[str, np.ndarray] = {}
-        for cam_name, jpeg in observation.items():
-            if cam_name not in self._cameras_ft:
-                continue
-            frame = self._decode_image(jpeg)
-            if frame is not None:
-                current_frames[cam_name] = frame
+        for cam_name in self._cameras_ft:
+            if cam_name not in observation:
+                raise ValueError(f"Missing configured camera: {cam_name}")
+            frame = self._decode_image(observation[cam_name])
+            if frame is None:
+                raise ValueError(f"Invalid configured camera image: {cam_name}")
+            current_frames[cam_name] = frame
 
         return current_frames, obs_dict
 
@@ -228,34 +250,34 @@ class LeKiwiClient(Robot):
 
         Attempts to retrieve and decode the latest message within a short timeout.
         If successful, updates and returns the new frames, speed, and arm state.
-        If no new data arrives or decoding fails, returns the last known values.
+        Cached data is usable only within observation_timeout_s of a complete packet.
+        A timeout does not close the sockets: the owner must still disconnect them.
         """
 
-        # 1. Get the latest message's frames from the socket
         latest_frames = self._poll_and_get_latest_message()
+        observation = self._parse_observation(latest_frames) if latest_frames is not None else None
+        if observation is not None:
+            try:
+                sampled_at = source_time(observation, self.config.observation_timeout_s)
+                new_frames, new_state = self._remote_state_from_obs(observation)
+                source_time(observation, self.config.observation_timeout_s)
+            except Exception as e:
+                logging.error(f"Error processing observation data: {e}")
+            else:
+                # Commit state and configured cameras together; partial packets cannot renew the cache.
+                self.last_frames = new_frames
+                self.last_remote_state = new_state
+                self.last_observation_at = sampled_at
 
-        # 2. If no message, return cached data
-        if latest_frames is None:
-            return self.last_frames, self.last_remote_state
-
-        # 3. Parse the multipart message
-        observation = self._parse_observation(latest_frames)
-
-        # 4. If JSON parsing failed, return cached data
-        if observation is None:
-            return self.last_frames, self.last_remote_state
-
-        # 5. Process the valid observation data
-        try:
-            new_frames, new_state = self._remote_state_from_obs(observation)
-        except Exception as e:
-            logging.error(f"Error processing observation data, serving last observation: {e}")
-            return self.last_frames, self.last_remote_state
-
-        self.last_frames = new_frames
-        self.last_remote_state = new_state
-
-        return new_frames, new_state
+        if not self.last_remote_state:
+            raise DeviceNotConnectedError("LeKiwi observation timeout: no complete initial observation")
+        age = time.monotonic() - self.last_observation_at
+        if not math.isfinite(age) or age > self.config.observation_timeout_s:
+            raise DeviceNotConnectedError(
+                f"LeKiwi observation timeout: last complete observation is {age:.3f}s old "
+                f"(limit {self.config.observation_timeout_s:.3f}s)"
+            )
+        return self.last_frames, self.last_remote_state
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
@@ -267,17 +289,35 @@ class LeKiwiClient(Robot):
 
         frames, obs_dict = self._get_data()
 
-        # Loop over each configured camera
-        for cam_name, frame in frames.items():
-            if frame is None:
-                logging.warning("Frame is None")
-                frame = np.zeros((640, 480, 3), dtype=np.uint8)
-            obs_dict[cam_name] = frame
-
-        return obs_dict
+        return {**obs_dict, **frames}
 
     def configure(self) -> None:
         pass
+
+    def set_base_action_provider(
+        self,
+        provider: Callable[[], dict[str, float]] | None,
+        *,
+        stop_requested: Callable[[], bool] | None = None,
+    ) -> None:
+        """Inject keyboard input and a final dispatch guard for an arm-only rollout.
+
+        Clearing both before teardown allows configured homing with zero base input.
+        """
+        if provider is not None and (not self.config.arm_only or not callable(provider)):
+            raise ValueError("A callable base provider requires an arm_only client")
+        if stop_requested is not None and (not self.config.arm_only or not callable(stop_requested)):
+            raise ValueError("A callable stop guard requires an arm_only client")
+        self._base_action_provider = provider
+        self._stop_requested = stop_requested
+
+    @check_if_not_connected
+    def stop_base(self) -> None:
+        """Send zero wheel velocities without authorizing another arm target."""
+        if self.zmq_cmd_socket is None:
+            raise DeviceNotConnectedError(f"{self} command socket is not initialized")
+        packet = command_packet(dict.fromkeys(BASE_KEYS, 0.0))
+        self.zmq_cmd_socket.send_string(json.dumps(packet, allow_nan=False), flags=self._zmq.NOBLOCK)
 
     @check_if_not_connected
     def send_action(self, action: RobotAction) -> RobotAction:
@@ -295,10 +335,35 @@ class LeKiwiClient(Robot):
         # Action values may be torch tensors (e.g. replayed from a dataset) or numpy
         # scalars; json.dumps only serializes Python primitives, so coerce each value to a
         # plain float before sending.
+        if self.config.arm_only and set(action) != set(ARM_KEYS):
+            raise ValueError("Arm-only policy actions require exactly six arm positions; base is keyboard-controlled")
+        if any(isinstance(value, bool) for value in action.values()):
+            raise ValueError("Action values must be finite numbers")
         action = {key: float(value) for key, value in action.items()}
+        if not all(math.isfinite(value) for value in action.values()):
+            raise ValueError("Action values must be finite numbers")
+        physical_action = action
+        if self.config.arm_only:
+            if not 0 <= action["arm_gripper.pos"] <= 100:
+                raise ValueError("Gripper target must be in [0,100]")
+            base = dict.fromkeys(BASE_KEYS, 0.0)
+            if self._base_action_provider is not None:
+                base = self._base_action_provider()
+                if not isinstance(base, dict) or set(base) != set(BASE_KEYS):
+                    raise ValueError("Keyboard base provider must return exactly three velocity keys")
+                if any(isinstance(value, bool) for value in base.values()):
+                    raise ValueError("Keyboard base velocities must be finite numbers")
+                base = {key: float(value) for key, value in base.items()}
+                if not all(math.isfinite(value) for value in base.values()):
+                    raise ValueError("Keyboard base velocities must be finite numbers")
+            physical_action = action | base
         if self.zmq_cmd_socket is None:
             raise DeviceNotConnectedError(f"{self} command socket is not initialized")
-        self.zmq_cmd_socket.send_string(json.dumps(action))  # action is in motor space
+        packet = json.dumps(command_packet(physical_action), allow_nan=False)
+        # Keyboard input can request stop while the command is being prepared.
+        if self._stop_requested is not None and self._stop_requested():
+            raise ActionDispatchCancelled
+        self.zmq_cmd_socket.send_string(packet)  # action is in motor space
 
         # TODO(Steven): Remove the np conversion when it is possible to record a non-numpy array value
         actions = np.array([action.get(k, 0.0) for k in self._state_order], dtype=np.float32)
@@ -310,10 +375,14 @@ class LeKiwiClient(Robot):
     @check_if_not_connected
     def disconnect(self) -> None:
         """Cleans ZMQ comms"""
+        self._close_transport()
 
-        if self.zmq_observation_socket is None or self.zmq_cmd_socket is None or self.zmq_context is None:
-            raise DeviceNotConnectedError(f"{self} ZMQ sockets are not initialized")
-        self.zmq_observation_socket.close()
-        self.zmq_cmd_socket.close()
-        self.zmq_context.term()
+    def _close_transport(self) -> None:
+        """Also valid after partial connection; queued commands cannot delay cleanup."""
+        for socket in (self.zmq_observation_socket, self.zmq_cmd_socket):
+            if socket is not None:
+                socket.close(linger=0)
+        if self.zmq_context is not None:
+            self.zmq_context.term()
+        self.zmq_observation_socket = self.zmq_cmd_socket = self.zmq_context = None
         self._is_connected = False

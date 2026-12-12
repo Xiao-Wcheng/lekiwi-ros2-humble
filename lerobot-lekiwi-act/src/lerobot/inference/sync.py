@@ -79,7 +79,8 @@ class SyncInferenceEngine(InferenceEngine):
         logger.info("SyncInferenceEngine started (inline mode — no background thread)")
 
     def stop(self) -> None:
-        """No background resources to stop."""
+        """Discard any remaining queued policy actions."""
+        self._policy.drop_queued_actions()
         logger.info("SyncInferenceEngine stopped")
 
     def reset(self) -> None:

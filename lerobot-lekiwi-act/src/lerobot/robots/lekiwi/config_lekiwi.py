@@ -82,11 +82,18 @@ class LeKiwiHostConfig:
     max_loop_freq_hz: int = 30
 
 
+    # JPEG observations are independent of the serial control cadence.
+    observation_hz: float = 30.0
+
+
 @RobotConfig.register_subclass("lekiwi_client")
 @dataclass
 class LeKiwiClientConfig(RobotConfig):
     # Network Configuration
     remote_ip: str
+    # ACT-only interface: six arm features; keyboard base remains a separate physical command.
+    arm_only: bool = False
+
     port_zmq_cmd: int = 5555
     port_zmq_observations: int = 5556
 
@@ -94,3 +101,5 @@ class LeKiwiClientConfig(RobotConfig):
 
     polling_timeout_ms: int = 15
     connect_timeout_s: int = 5
+    # Maximum source age; requires the same host/boot clock as the server.
+    observation_timeout_s: float = 0.5

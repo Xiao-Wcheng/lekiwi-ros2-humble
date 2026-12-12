@@ -1658,6 +1658,7 @@ def test_hung_compile_warmup_faults_then_reaches_control_thread_hold():
         assert not engine._reset_pending, "a hung model must not receive a concurrent reset"
         assert not shutdown.is_set(), "shutdown must wait until the local hold has been applied"
         context = SimpleNamespace(
+            runtime=SimpleNamespace(shutdown_event=shutdown),
             policy=SimpleNamespace(inference=engine),
             data=SimpleNamespace(dataset_features={}, ordered_action_keys=[]),
             hardware=SimpleNamespace(robot_wrapper=engine._robot),

@@ -26,6 +26,7 @@ variants so the broken ones are reproduced rather than merely absent.
 from __future__ import annotations
 
 from collections import deque
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -292,7 +293,7 @@ def _run_sync_tick(*, align_state, align_action, remap):
     ctx = SimpleNamespace(
         runtime=SimpleNamespace(
             cfg=SimpleNamespace(max_action_jump_deg=None),
-            shutdown_event=SimpleNamespace(set=lambda: None),
+            shutdown_event=Event(),
         ),
         hardware=SimpleNamespace(robot_wrapper=SimpleNamespace(send_action=lambda action: action)),
         processors=SimpleNamespace(robot_action_processor=lambda pair: pair[0]),

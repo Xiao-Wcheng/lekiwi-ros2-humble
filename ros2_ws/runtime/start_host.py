@@ -1,4 +1,4 @@
-"""Explicit real-hardware host entry point using the unmodified official LeKiwi host."""
+"""Explicit real-hardware host entry point using the repository LeKiwi host."""
 
 import argparse
 import inspect
@@ -31,8 +31,10 @@ def main():
         raise SystemExit(
             "Robot calibration is missing. Calibrate interactively with lerobot-calibrate first."
         )
-    host = LeKiwiHostConfig(connection_time_s=cfg["host_duration_s"], max_loop_freq_hz=cfg["fps"])
-    inspect.unwrap(run_host)(LeKiwiServerConfig(robot=robot_config, host=host))
+    host = LeKiwiHostConfig(connection_time_s=cfg["host_duration_s"],
+                            max_loop_freq_hz=cfg.get("control_hz", 60.0),
+                            observation_hz=cfg.get("observation_hz", cfg["fps"]))
+    inspect.unwrap(run_host)(LeKiwiServerConfig(robot=robot_config, host=host, allow_calibration_prompt=False))
 
 
 if __name__ == "__main__":

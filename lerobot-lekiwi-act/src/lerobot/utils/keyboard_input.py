@@ -162,11 +162,10 @@ def apply_recording_control(control: str, events: dict) -> None:
     """
     if control == "right":
         print("Right arrow key pressed. Exiting loop...")
-        events["exit_early"] = True
+        events.update(exit_early=True, next_requested=True)
     elif control == "left":
         print("Left arrow key pressed. Exiting loop and rerecord the last episode...")
-        events["rerecord_episode"] = True
-        events["exit_early"] = True
+        events.update(exit_early=True, rerecord_episode=True)
     elif control == "esc":
         print("Escape key pressed. Stopping data recording...")
         events["stop_recording"] = True
@@ -419,10 +418,11 @@ def init_keyboard_listener(*, reserved_keys: Collection[str] = ()):
     Returns:
         A tuple ``(listener, events)`` where ``listener`` exposes ``.stop()`` or is
         ``None``, and ``events`` is the dict of flags (``exit_early``,
-        ``rerecord_episode``, ``stop_recording``) set by key presses.
+        ``next_requested``, ``rerecord_episode``, ``stop_recording``) set by key presses.
     """
     events = {
         "exit_early": False,
+        "next_requested": False,
         "rerecord_episode": False,
         "stop_recording": False,
     }

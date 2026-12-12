@@ -1,5 +1,15 @@
 # LeKiwi ROS2 Humble 封装
 
+[失联保持、启动反馈和推理停止修复](../docs/remaining-runtime-fixes-2026-12-12.md)
+
+[采集顺序与按键：先保存，再复位](../docs/record-save-reset-2026-12-12.md)
+
+[录制就绪、调速与配置选择修复](../docs/record-readiness-fixes-2026-12-12.md)
+
+[本轮六项审查修复](../docs/audit-fixes-2026-12-12.md)
+
+本版采集和 ACT 的 `observation.state`、`action` 均为 6 维机械臂/夹爪位置，另保存当前配置的相机图像。底盘由键盘独立控制，三轴速度不进入数据或模型输入输出。旧 9 维数据与模型不自动转换，新采集请选择新的 `dataset_root` 并训练 6 维模型。
+
 位置：`/home/liushuo/Lekiwi/ros2_ws`。原始源码保留在 `/home/liushuo/Lekiwi/lerobot-lekiwi-act`，本工作空间新增 ROS2 接口、Python3.12 任务入口和启动脚本，不改 ACT 算法。
 
 LeRobot 源码已整体同步到官方 `main` 的固定版本 `7317d6a0d3891c3d338e7287a504b279045e3846`（版本号仍为 `0.7.1`），包含组合遥操作所需的新接口。安装、版本检查和验证范围见 [LeRobot 升级说明](UPGRADE_LEROBOT.md)。`config/tested-linux-environment.txt`、`config/lerobot-conda-validation.json` 和原 `verification/result-summary.json` 是升级前的历史记录，不能作为新版已通过真机或训练验证的凭据。
@@ -61,7 +71,7 @@ ros2 topic pub --rate 10 /cmd_vel geometry_msgs/msg/Twist \
 bash /home/liushuo/Lekiwi/ros2_ws/scripts/start.sh real
 ```
 
-这条命令会连接真实硬件。主控运行时长默认一小时，指令看门狗保留官方 0.5 秒超时。夹爪保持原始 0～100 标定值；机械臂旋转关节统一使用角度配置，ROS2 侧转换为弧度。`max_relative_target_degrees` 默认 10 度，限制每次机械臂目标与当前位置的差值，不代替按实际安装设置关节范围。
+这条命令会连接真实硬件。主控运行时长默认一小时，host 看门狗上限默认 0.5 秒，本封装控制包的有效期最长 0.3 秒，以更早期限为准；到期停车并保持机械臂当前实测姿态。夹爪保持原始 0～100 标定值；机械臂旋转关节统一使用角度配置，ROS2 侧转换为弧度。`max_relative_target_degrees` 默认 180 度，限制每次机械臂目标与当前位置的差值，不代替按实际安装设置关节范围。
 
 ## ROS2 接口
 
@@ -87,7 +97,7 @@ bash /home/liushuo/Lekiwi/ros2_ws/scripts/start.sh real
 ros2 service call /lekiwi/estop std_srvs/srv/SetBool '{data: true}'
 ```
 
-急停锁定后会拒绝控制指令并请求停止受管理任务。释放急停不会自动恢复运动。服务只在桥接层生效；主控进程失联时由官方看门狗停止底盘。没有发布虚构的 `/odom`、地图、TF 或相机内参；这份封装不包含导航或 MoveIt。
+急停锁定后会拒绝控制指令并请求停止受管理任务。释放急停不会自动恢复运动。服务只在桥接层生效；桥接控制指令失联而硬件 host 仍在运行时，看门狗会停车并撤销旧机械臂目标，使其保持新鲜实测姿态；目标写入/回读失败会报告并阻止继续运动。没有发布虚构的 `/odom`、地图、TF 或相机内参；这份封装不包含导航或 MoveIt。
 
 ## 采集与 ACT
 
@@ -102,8 +112,8 @@ ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 
 | 按键 | 作用 |
 |---|---|
-| `→` 或 `N` | 提前结束当前条；复位结束后保存并进入下一条。复位期间再按一次可提前结束复位 |
-| `←` 或 `R` | 丢弃当前条并重录；在复位期间按下也可丢弃刚录完、尚未保存的这一条 |
+| `→` 或 `N` | 提前结束当前条，先保存再复位；复位期间再按可提前结束间隔、开始下一条 |
+| `←` 或 `R` | 丢弃尚未保存的当前条，复位后重录；复位期间忽略 R，已经保存的条目保留 |
 | `Esc` 或 `Q` | 结束整个采集会话，保存尚未被丢弃的有效数据并收尾退出 |
 
 `W/S/A/D` 平移、`Z/X` 旋转、`+/-` 调速仍用于底盘控制，机械臂和夹爪由 SO101 示教臂控制。推荐使用 `N/R/Q`，方向键在远程桌面中可能被拦截。
@@ -112,7 +122,7 @@ ros2 service call /lekiwi/stop_recording std_srvs/srv/Trigger '{}'
 
 后台采集进程需要真机电脑可用的桌面键盘监听；无桌面或纯 SSH 后台环境无法捕获按键时，会继续按时长自动分段，仍可调用 `stop_recording` 服务结束。
 
-采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前已经采集的部分 episode。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
+采集进程使用 SO101 主臂控制机械臂、键盘控制底盘；需要本机可用的桌面键盘会话。通过纯 SSH 启动时，可能还需要按实际桌面会话配置 DISPLAY/XAUTHORITY。数据只保存到本地，不自动上传。中途停止会保存当前时序有效的部分 episode；漏采样造成时序无效的当前条会丢弃。停止请求立即切回 ROS/零速，后台进程可能还需时间编码和 finalize；等待状态显示任务退出，再开始新任务。
 
 训练无需占用机器人或 ROS2：
 
@@ -134,7 +144,7 @@ ros2 service call /lekiwi/start_policy std_srvs/srv/Trigger '{}'
 ros2 service call /lekiwi/stop_policy std_srvs/srv/Trigger '{}'
 ```
 
-部署前会检查模型的图像名称和尺寸与当前 `wrist` 单摄配置一致，旧 `front` 模型或错误尺寸会给出明确错误。正常运行到 `policy_duration_s` 后，默认只让机械臂/夹爪回到部署开始时的姿态；回位报文中的三轴底盘速度补为 0，使底盘保持停止。正常策略或遥操作的完整 9 维动作仍保留实际指定的底盘速度。这里没有底盘定位或回原点功能。`stop_policy`、切换控制源和急停会立即收回策略控制权，不继续执行后台回位。
+部署前会检查模型的图像名称和尺寸与当前 `wrist` 单摄配置一致，旧 `front` 模型或错误尺寸会给出明确错误。正常运行到 `policy_duration_s` 后，默认只让机械臂/夹爪回到部署开始时的姿态；回位报文中的三轴底盘速度补为 0，使底盘保持停止。ACT 只预测 6 项机械臂目标，底盘独立读取键盘命令；底层车体指令同时发送关节目标和底盘速度。这里没有底盘定位或回原点功能。`stop_policy`、切换控制源和急停会立即收回策略控制权，不继续执行后台回位。
 
 任务服务返回“启动”表示子进程已创建；加载模型、设备连接和后续退出情况以 `/lekiwi/status` 及 `/home/liushuo/Lekiwi/logs/tasks/` 的日志为准。不会同时启动采集和 ACT；待旧任务退出后再启动新任务。
 
@@ -145,8 +155,10 @@ bash /home/liushuo/Lekiwi/ros2_ws/scripts/build.sh
 bash /home/liushuo/Lekiwi/ros2_ws/scripts/test.sh
 ```
 
-测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。图像/状态时间戳是主控观测到达桥接节点的时间，官方协议不提供硬件采集时间；目前没有相机标定和传感器时间同步。
+测试使用独立 ROS_DOMAIN_ID=91 和临时端口，不连接真实设备。消息时效检查使用 host 记录的源头采样时间，ROS 消息时间戳使用节点的 ROS 时钟；目前没有相机标定和传感器硬件时间同步，也不提供相机硬件曝光时间。
 
 训练更新步数和 batch size 仍由 `scripts/train_act.sh` 的 `--steps` / `--batch_size` 控制，默认 100000 步、8；可在启动命令末尾追加参数覆盖，`episodes` 只控制采集条数。训练默认输出 `/home/liushuo/Lekiwi/outputs/lekiwi_wrist_act`，已有输出目录需换名或通过 checkpoint 配置恢复训练。
 
 训练冒烟脚本使用 LeRobot 的 Python3.12+ 解释器，以 `-m lerobot.scripts.lerobot_train` 启动训练和断点恢复；不能使用 ROS 的 Python3.10 替代。其 CUDA 训练结果需要在实际训练电脑重新验证。
+
+本次跨项目统一修复的行为、数据格式和配置兼容要求见 [统一修复说明](../docs/unified-repair-2026-12-12.md)。
